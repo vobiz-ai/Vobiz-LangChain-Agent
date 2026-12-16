@@ -1,0 +1,50 @@
+[project]
+name = "vobiz-langchain-agent"
+version = "0.1.0"
+description = "A LangChain agent that uses the Vobiz MCP Server's telephony tools through langchain-mcp-adapters."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi==0.168.1",
+    "langchain==1.7.0",
+    "langchain-mcp-adapters==0.3.2",
+    "langchain-openai==1.8.10",
+    "python-dotenv>=1.0",
+    "uvicorn==0.57.0",
+]
+
+[project.optional-dependencies]
+anthropic = ["langchain-anthropic==1.9.1"]
+google = ["langchain-google-genai==4.6.0"]
+
+[project.scripts]
+vobiz-agent = "vobiz_langchain_agent.cli:main"
+vobiz-phone-agent = "vobiz_langchain_agent.phone:main"
+vobiz-phone-call = "vobiz_langchain_agent.call:main"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28",
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.8",
+]
+
+[build-system]
+requires = ["uv_build>=0.11.1,<0.12.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-m 'not smoke'"
+pythonpath = ["tests"]
+markers = ["smoke: talks to the real Vobiz API (needs VOBIZ_AUTH_ID / VOBIZ_AUTH_TOKEN)"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
