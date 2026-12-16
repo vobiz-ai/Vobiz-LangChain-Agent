@@ -43,11 +43,11 @@ async def open_vobiz_tools(
         yield select_tools(tools, settings.tools)
 
 
-def build_agent(tools: Sequence[BaseTool], model: str | BaseChatModel):
+def build_agent(tools: Sequence[BaseTool], model: str | BaseChatModel, system_prompt: str = SYSTEM_PROMPT):
     """Create the agent. `model` is a "provider:model" string for init_chat_model, or a chat model."""
     if isinstance(model, str):
         model = init_chat_model(model)
-    return create_agent(model, tools=list(tools), system_prompt=SYSTEM_PROMPT)
+    return create_agent(model, tools=list(tools), system_prompt=system_prompt)
 
 
 async def ask(agent, history: list[AnyMessage], question: str) -> tuple[str, list[str], list[AnyMessage]]:

@@ -1,6 +1,6 @@
 # Vobiz LangChain agent
 
-A LangChain agent that answers questions about your Vobiz account, using the Vobiz MCP Server's tools through `langchain-mcp-adapters`.
+A LangChain agent that answers questions about your Vobiz account, in a terminal chat or on a phone call, using the Vobiz MCP Server's tools through `langchain-mcp-adapters`.
 
 ```text
 you> What is my Vobiz account balance?
@@ -23,7 +23,7 @@ flowchart LR
 3. `create_agent` (LangChain v1) runs the tool-calling loop with the model you pick in `VOBIZ_AGENT_MODEL`.
 4. The MCP server calls the Vobiz API with your Auth ID and Auth Token, and enforces its own guardrails.
 
-The code is in `src/vobiz_langchain_agent/`: `config.py` (settings), `tools.py` (tool filter), `agent.py` (MCP session and agent), `cli.py` (chat loop).
+The code is in `src/vobiz_langchain_agent/`: `config.py` (settings), `tools.py` (tool filter), `agent.py` (MCP session and agent), `cli.py` (chat loop), `phone.py` (phone webhook server) and `call.py` (outbound call script).
 
 ## Prerequisites
 
@@ -140,11 +140,86 @@ The agent ships read-only. Calls, messages and account changes are off in the Vo
 
 Messaging (`VOBIZ_ENABLE_MESSAGING`) and account changes such as numbers, trunks and applications (`VOBIZ_ENABLE_PROVISIONING`) work the same way. The server enforces its limits even if the model asks for more, and tools that act need an explicit confirmation. The agent's system prompt tells it to repeat the destination back and wait for your yes.
 
+## Phone agent: inbound and outbound calls
+
+The same agent can talk on real phone calls. `uv run vobiz-phone-agent` starts a small FastAPI webhook server. It turns each thing the caller says into one agent turn, using VobizXML.
+
+```mermaid
+sequenceDiagram
+    participant P as Caller
+    participant V as Vobiz
+    participant S as vobiz-phone-agent
+    participant A as LangChain agent + Vobiz MCP tools
+    P->>V: Calls your Vobiz number (or answers an outbound call)
+    V->>S: POST /voice/answer
+    S-->>V: <Gather inputType="speech"><Speak>greeting</Speak></Gather>
+    P->>V: Speaks
+    V->>S: POST /voice/turn (Speech, CallUUID)
+    S->>A: One agent turn, with this call's memory
+    A-->>S: Short answer
+    S-->>V: <Gather><Speak>answer</Speak></Gather>
+    Note over P,S: Repeats until goodbye, then <Hangup/>
+    V->>S: POST /voice/hangup (memory cleared)
+```
+
+| Route | Vobiz sends it when | Reply |
+|---|---|---|
+| `POST /voice/answer` | The call connects (answer URL) | Greeting inside `<Gather inputType="speech">` |
+| `POST /voice/turn` | The caller finishes a sentence (Gather `action`) | The agent's answer, then the next `<Gather>`. `<Hangup/>` after "goodbye" or `VOBIZ_PHONE_MAX_TURNS` turns |
+| `POST /voice/hangup` | The call ends (hangup URL) | Empty `<Response/>`; the call's memory is cleared |
+
+Conversation memory is kept per `CallUUID` in the server process. If you run several replicas, move it to a shared store such as Redis.
+
+### Set it up
+
+1. **Get a public https URL** for port 8000. For testing, a tunnel works, for example `cloudflared tunnel --url http://localhost:8000`.
+2. **Start the server** with that URL:
+
+   ```bash
+   PUBLIC_URL=https://YOUR-TUNNEL.trycloudflare.com uv run vobiz-phone-agent
+   ```
+
+3. **Inbound calls.** In the [Vobiz console](https://console.vobiz.ai), create or edit a Vobiz Application. Set its answer URL to `https://YOUR-TUNNEL.trycloudflare.com/voice/answer` and its hangup URL to `…/voice/hangup`, both with method `POST`. Then attach one of your Vobiz phone numbers to that application, and call the number.
+4. **Outbound calls.** With the server running, place a call that connects the person you call to the agent:
+
+   ```bash
+   VOBIZ_ENABLE_CALLS=true VOBIZ_ALLOWED_DESTINATIONS=TO_NUMBER \
+   PUBLIC_URL=https://YOUR-TUNNEL.trycloudflare.com \
+   uv run vobiz-phone-call --from FROM_NUMBER --to TO_NUMBER
+   ```
+
+   `FROM_NUMBER` is a Vobiz number on your account and `TO_NUMBER` is the number to call, both in E.164 (`+919876543210`). The script calls the Vobiz MCP Server's `make_call` tool directly, with no LLM in between. It adds your public host to `VOBIZ_ALLOWED_URL_HOSTS` and asks you to type `yes` before it dials.
+
+The step-by-step live test, with what to expect in the logs, is in [`docs/LIVE-CALL-TEST.md`](docs/LIVE-CALL-TEST.md).
+
+### Safety
+
+> **Warning:** phone calls are real. They ring real phones and are billed to your Vobiz account, and speech recognition on each turn is billed too. Test with your own numbers first.
+
+- **Read-only on calls.** The phone agent gets only tools the Vobiz MCP Server marks as read-only, whatever `VOBIZ_AGENT_TOOLS` says. The caller's words are speech-recognition output, not instructions to change your account. Set `VOBIZ_PHONE_ALLOW_ACTIONS=true` only if you trust every caller.
+- **Signed webhooks.** The server checks the `X-Vobiz-Signature-V3` (or V2) header with your Auth Token, over `PUBLIC_URL` plus the path. It rejects a bad signature or a reused nonce with `403`. See [Validating callbacks](https://www.vobiz.ai/docs/concepts/validating-callbacks). Vobiz adds these headers only when the callback URL has credentials configured, so by default (`verify_if_present`) an unsigned request is accepted and logged as `webhook signature: absent`. Once your logs show `webhook signature: valid`, set `VOBIZ_PHONE_WEBHOOK_SIGNATURE=require` so unsigned requests are refused too.
+- **Outbound guardrails.** `vobiz-phone-call` works only with `VOBIZ_ENABLE_CALLS=true`, and the MCP server still enforces `VOBIZ_ALLOWED_DESTINATIONS`, `VOBIZ_ALLOWED_COUNTRY_CODES`, `VOBIZ_MAX_CALLS_PER_HOUR` and the other limits.
+- **Keep answers fast.** Vobiz waits for `/voice/turn` to reply while the model and tools run. Pick a fast model, and keep the default tool set small.
+
+### Phone settings
+
+| Variable | Default | What it does |
+|---|---|---|
+| `PUBLIC_URL` | (required) | Public base URL of this server; used in the Gather `action` and for signature checks |
+| `PORT` / `HOST` | `8000` / `127.0.0.1` | Where the server listens |
+| `VOBIZ_PHONE_LANGUAGE` | `en-US` | Speech recognition and text-to-speech language |
+| `VOBIZ_PHONE_VOICE` | `WOMAN` | `WOMAN` or `MAN` |
+| `VOBIZ_PHONE_GREETING` | "Hi, this is your Vobiz assistant…" | First thing the caller hears |
+| `VOBIZ_PHONE_MAX_TURNS` | `8` | Turns before the agent says goodbye and hangs up |
+| `VOBIZ_PHONE_GATHER_TIMEOUT` | `10` | Seconds to wait for the caller to speak (Gather `executionTimeout`, 5–60) |
+| `VOBIZ_PHONE_WEBHOOK_SIGNATURE` | `verify_if_present` | `verify_if_present`, `require` (recommended once calls arrive signed) or `off` |
+| `VOBIZ_PHONE_ALLOW_ACTIONS` | `false` | Let callers' turns use tools that change things |
+
 ## Tests
 
 ```bash
 uv run ruff check .
-uv run pytest                 # offline: config, tool filter, mocked MCP client, scripted agent turn
+uv run pytest                 # offline: config, tool filter, mocked MCP client, scripted agent turn, phone webhooks
 ```
 
 Smoke tests talk to your real Vobiz account and only read data:
@@ -167,6 +242,10 @@ VOBIZ_SMOKE_AGENT=1 uv run pytest -m smoke   # also one real LLM turn
 | `Unknown Vobiz tool(s) in VOBIZ_AGENT_TOOLS` | Run `uv run vobiz-agent --list-tools` with `VOBIZ_AGENT_TOOLS=all` to see the names. |
 | The agent says calling is disabled | That is the default. See [Let the agent place calls](#let-the-agent-place-calls). |
 | `VOBIZ_MCP_URL must end in /mcp/<VOBIZ_HTTP_SECRET>` | Use the full URL the HTTP server prints, with your secret at the end. |
+| With `require`, logs show `rejected /voice/answer: no X-Vobiz-Signature-V3/V2 headers` | Vobiz is not signing this URL yet. Configure credentials on the application's callback URLs, or go back to `verify_if_present`. |
+| Logs say `bad or replayed signature` | `PUBLIC_URL` must match the URL in the Vobiz Application exactly (scheme, host, no trailing path). |
+| The call ends right after it connects | Check the answer URL is `…/voice/answer` with method `POST`, and that the tunnel is still running. |
+| The caller hears "Sorry, something went wrong" | The model call failed. The server log shows the error, usually a missing or wrong provider key. |
 
 ## Links
 

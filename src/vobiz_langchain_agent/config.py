@@ -12,7 +12,7 @@ DEFAULT_MODEL = "openai:gpt-6.2-sol"
 DEFAULT_MCP_VERSION = "1.4.3"
 DEFAULT_TOOLS = "default"
 
-# Variables read by this example only. Every other VOBIZ_* variable is passed to the MCP server.
+# Read by this example only (as is VOBIZ_PHONE_*). Every other VOBIZ_* variable goes to the MCP server.
 AGENT_VARS = frozenset(
     {"VOBIZ_AGENT_MODEL", "VOBIZ_AGENT_TOOLS", "VOBIZ_MCP_TRANSPORT", "VOBIZ_MCP_URL", "VOBIZ_MCP_VERSION"}
 )
@@ -56,7 +56,11 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
 
     model = get("VOBIZ_AGENT_MODEL", DEFAULT_MODEL)
     tools = get("VOBIZ_AGENT_TOOLS", DEFAULT_TOOLS)
-    server_env = {k: v for k, v in env.items() if k.startswith("VOBIZ_") and k not in AGENT_VARS}
+    server_env = {
+        k: v
+        for k, v in env.items()
+        if k.startswith("VOBIZ_") and k not in AGENT_VARS and not k.startswith("VOBIZ_PHONE_")
+    }
 
     mcp_url = None
     if transport == "stdio":
